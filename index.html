@@ -423,7 +423,7 @@ body{padding-left:var(--safe-l);padding-right:var(--safe-r);overscroll-behavior-
       <section id="view-recent" class="view" aria-label="Recent transactions">
         <div class="search">
           <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="m20 20-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-          <input id="txSearch" type="search" placeholder="Filter loaded transactions" autocomplete="off">
+          <input id="txSearch" type="search" placeholder="Search all transactions" autocomplete="off">
         </div>
         <div class="hint-line">Tap a transaction to edit it &#183; tap the circle to mark it cleared</div>
         <div id="txList"></div>
@@ -609,6 +609,7 @@ body{padding-left:var(--safe-l);padding-right:var(--safe-r);overscroll-behavior-
   'use strict';
   var S = { boot: null, balances: [], month: null, year: null, charts: {}, filter: 'all', spendCache: {},
             short: [], rec: { items: [], hasMore: false, loaded: false, loading: false },
+            all: null, allLoading: false, searchItems: [],
             edit: null, loc: null, locStatus: 'idle', places: [], autofill: null, split: null };
   var PALETTE = ['#1f9e8f','#2bb39a','#e58fc0','#5fc4d6','#f2a541','#e06c5a','#8c83f5','#9fd8cb','#c9a227','#5b9de6','#6b7488'];
   var PAGE = 50;
@@ -740,7 +741,19 @@ body{padding-left:var(--safe-l);padding-right:var(--safe-r);overscroll-behavior-
   }
   var isIncome = function (c) { return /^\s*--\s*Income/i.test(c); };
   var isTransfer = function (c) { return /^\s*--/.test(c); };
-  function strip(t) { return { row: t.row, date: t.date, description: t.description, category: t.category, account: t.account, amount: t.amount, flow: t.flow, cleared: !!t.cleared }; }
+  function strip(t) {
+    var o = { row: t.row, date: t.date, description: t.description, category: t.category, account: t.account, amount: t.amount, flow: t.flow, cleared: !!t.cleared };
+    if (t.memo) o.memo = String(t.memo);
+    return o;
+  }
+  /* Same rules as api/Code.gs txMatches_: payee/description, category, account, memo, amount ("43.92" or "43"). */
+  function txMatches(t, q) {
+    q = String(q || '').trim().toLowerCase();
+    if (!q) return false;
+    var amt = Math.abs(Number(t.amount) || 0);
+    var hay = [t.description, t.category, t.account, t.memo || '', amt.toFixed(2), String(amt)].join(' ').toLowerCase();
+    return hay.indexOf(q) >= 0;
+  }
   function sameTx(a, b) {
     return a.row === b.row && a.date === b.date && a.description === b.description && a.category === b.category &&
       a.account === b.account && +a.amount === +b.amount && a.flow === b.flow && !!a.cleared === !!b.cleared;
@@ -1391,23 +1404,65 @@ body{padding-left:var(--safe-l);padding-right:var(--safe-r);overscroll-behavior-
   }
   function renderTxList() {
     var q = $('txSearch').value.trim().toLowerCase(), html = '', day = null, open = false;
-    var shown = 0;
-    S.rec.items.forEach(function (t, i) {
-      if (q && (t.description + ' ' + t.category + ' ' + t.account + ' ' + (+t.amount).toFixed(2)).toLowerCase().indexOf(q) < 0) return;
+    var shown = 0, searching = !!q;
+    var list = searching ? S.searchItems : S.rec.items;
+    var src = searching ? 'search' : 'rec';
+    list.forEach(function (t, i) {
       if (t.date !== day) {
         if (open) html += '</ul>';
         day = t.date; open = true;
         html += '<div class="group-title"><span>' + esc(dayLabel(t.date)) + '</span></div><ul class="list tx-list">';
       }
-      html += txRow(t, 'rec', i); shown++;
+      html += txRow(t, src, i); shown++;
     });
     if (open) html += '</ul>';
-    if (!S.rec.loaded) html = '<div class="list"><div class="empty">Loading\u2026</div></div>';
-    else if (!shown) html = '<div class="list"><div class="empty">' + (q ? 'No loaded transactions match' : 'No transactions yet') + '</div></div>';
-    var pend = q ? '' : pendHtml();
+    if (searching && S.allLoading && !S.all) html = '<div class="list"><div class="empty">Searching\u2026</div></div>';
+    else if (!searching && !S.rec.loaded) html = '<div class="list"><div class="empty">Loading\u2026</div></div>';
+    else if (!shown) html = '<div class="list"><div class="empty">' + (searching ? 'No transactions match' : 'No transactions yet') + '</div></div>';
+    var pend = searching ? '' : pendHtml();
     if (pend) html = '<div class="group-title"><span>Saving</span></div><ul class="list tx-list">' + pend + '</ul>' + html;
     $('txList').innerHTML = html;
-    $('loadMore').hidden = !S.rec.hasMore;
+    $('loadMore').hidden = searching || !S.rec.hasMore;
+  }
+  function applySearchFilter() {
+    var q = $('txSearch').value.trim().toLowerCase();
+    S.searchItems = (q && S.all) ? S.all.filter(function (t) { return txMatches(t, q); }) : [];
+    renderTxList();
+  }
+  var allSeq = 0;
+  function loadAllTransactions() {
+    if (S.all || S.allLoading) return S.allLoading || Promise.resolve(S.all);
+    var seq = ++allSeq;
+    S.allLoading = call('getAllTransactions').then(function (res) {
+      if (seq !== allSeq) return S.all;
+      S.all = (res && res.items ? res.items : []).map(strip);
+      return S.all;
+    }).catch(function (e) {
+      if (seq !== allSeq) return S.all;
+      S.all = null;
+      if ($('txSearch').value.trim()) toast(errMsg(e, 'Could not search transactions'));
+      return null;
+    }).then(function (items) {
+      if (seq === allSeq) S.allLoading = null;
+      return items;
+    });
+    return S.allLoading;
+  }
+  function dropAllCache() { allSeq++; S.all = null; S.allLoading = null; }
+  function ensureAllAndFilter() {
+    if (!$('txSearch').value.trim()) { S.searchItems = []; renderTxList(); return Promise.resolve(); }
+    if (S.all) { applySearchFilter(); return Promise.resolve(); }
+    renderTxList();
+    return loadAllTransactions().then(function () { applySearchFilter(); });
+  }
+  var searchT = 0;
+  function onTxSearchInput() {
+    var q = $('txSearch').value.trim();
+    if (!q) { S.searchItems = []; renderTxList(); return; }
+    if (S.all) { applySearchFilter(); return; }
+    renderTxList();
+    clearTimeout(searchT);
+    searchT = setTimeout(function () { ensureAllAndFilter(); }, 250);
   }
   function loadRecent(reset, quiet) {
     if (S.rec.loading) return Promise.resolve();
@@ -1424,20 +1479,26 @@ body{padding-left:var(--safe-l);padding-right:var(--safe-r);overscroll-behavior-
   }
   function ensureRecent() { if (!S.rec.loaded) loadRecent(true); else renderTxList(); }
   $('loadMore').addEventListener('click', function () { loadRecent(false); });
-  $('txSearch').addEventListener('input', renderTxList);
+  $('txSearch').addEventListener('input', onTxSearchInput);
+  $('txSearch').addEventListener('focus', function () { loadAllTransactions(); });
 
-  function arrFor(src) { return src === 'short' ? S.short : S.rec.items; }
+  function arrFor(src) { return src === 'short' ? S.short : src === 'search' ? S.searchItems : S.rec.items; }
   // apply a server result to every copy of the transaction we hold
   function applyEverywhere(orig, item) {
-    S.rec.items.forEach(function (t) { if (sameTx(t, orig)) { Object.assign(t, strip(item)); } });
-    S.short.forEach(function (t) { if (sameTx(t, orig)) { Object.assign(t, strip(item)); } });
+    var next = strip(item);
+    [S.rec.items, S.short, S.all || [], S.searchItems].forEach(function (list) {
+      list.forEach(function (t) { if (sameTx(t, orig)) { Object.assign(t, next); } });
+    });
   }
   function afterWrite(res) {
     writeSeq++;
     if (res.recent) renderRecent(res.recent);
     if (res.balances) { S.balances = res.balances; renderBalances(); addForm.showCatBalance(); }
     markSpendStale();
-    renderTxList(); saveCache();
+    dropAllCache();
+    if ($('txSearch').value.trim()) ensureAllAndFilter();
+    else { S.searchItems = []; renderTxList(); }
+    saveCache();
   }
   function onTxListClick(e) {
     var li = e.target.closest('li[data-src]'); if (!li) return;
@@ -1451,7 +1512,7 @@ body{padding-left:var(--safe-l);padding-right:var(--safe-r);overscroll-behavior-
   function toggleCleared(t) {
     if (t._busy) return;
     var orig = strip(t), want = !t.cleared;
-    var copies = S.rec.items.concat(S.short).filter(function (x) { return x === t || sameTx(x, orig); });
+    var copies = S.rec.items.concat(S.short, S.all || [], S.searchItems).filter(function (x) { return x === t || sameTx(x, orig); });
     copies.forEach(function (x) { x._busy = true; x.cleared = want; });
     renderTxList(); renderShort(); writeSeq++;
     call('setCleared', orig, want).then(function (res) {
@@ -1775,7 +1836,9 @@ body{padding-left:var(--safe-l);padding-right:var(--safe-r);overscroll-behavior-
     if (pg && !o.partial && (!keepLong || o.force)) {
       S.rec.items = pg.items.map(strip); S.rec.hasMore = !!pg.hasMore; S.rec.loaded = true;
     }
-    if (S.rec.loaded) renderTxList();
+    if (o.force) dropAllCache();
+    if ($('txSearch').value.trim()) ensureAllAndFilter();
+    else if (S.rec.loaded) renderTxList();
     var wasHidden = $('loading').classList.contains('hide');
     $('loading').classList.add('hide');
     if (first || !wasHidden) {
